@@ -1,195 +1,221 @@
-/**
- * 弹幕接口回归测试：resources=bilibarrage2 契约
- * （protobuf 解码、mode 映射、分页 cid、/player 路由）
- */
-
-import { describe, it, expect, afterEach } from 'vitest';
-import worker, { parseDanmakuElems, resolveBarrage , resetTransportHealth } from '../index.js';
-import { installFetchMock, makeResponse } from './setup.js';
-
-afterEach(() => resetTransportHealth());
-
-// --- 极简 protobuf 编码（测试专用） ---
-function varint(n) {
-    const out = [];
-    let v = n;
-    do { let b = v & 0x7f; v = Math.floor(v / 128); if (v > 0) b |= 0x80; out.push(b); } while (v > 0);
-    return out;
-}
-function tag(field, wt) { return varint((field << 3) | wt); }
-function lenDelim(field, bytes) { return [...tag(field, 2), ...varint(bytes.length), ...bytes]; }
-function varintField(field, value) { return [...tag(field, 0), ...varint(value)]; }
-function strBytes(s) { return [...new TextEncoder().encode(s)]; }
-function danmakuElem({ content, progress, mode }) {
-    return [...varintField(2, progress), ...varintField(3, mode), ...lenDelim(7, strBytes(content))];
-}
-function segReply(elems) {
-    const out = [];
-    for (const e of elems) out.push(...lenDelim(1, e));
-    return new Uint8Array(out);
-}
-
-
-function binaryResponse(bytes) {
-    return new Response(new Uint8Array(bytes), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
-}
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker, { parseDanmakuElems, resolveBarrage } from '../index.js';
 
 const HOST = 'https://bili.test';
+const BVID = 'BV1AbCdEfGhJ';
+const PAGELIST = '/x/player/pagelist';
+const SEGMENT = '/x/v2/dm/web/seg.so';
+
+afterEach(() => vi.unstubAllGlobals());
+
+function mockFetch(routes) {
+    const fetch = vi.fn(async (input) => {
+        const url = new URL(input);
+        const route = routes[url.pathname];
+        if (!route) throw new Error('Unexpected upstream request: ' + url.pathname);
+        return route(url);
+    });
+    vi.stubGlobal('fetch', fetch);
+    return fetch;
+}
+
+function pageReply(pages) {
+    return Response.json({ code: 0, data: pages });
+}
+
+function segmentReply(elems = []) {
+    return new Response(new Uint8Array(elems.flatMap(elem => messageField(1, elem))), {
+        headers: { 'Content-Type': 'application/octet-stream' },
+    });
+}
+
+function varint(value) {
+    const bytes = [];
+    do {
+        const digit = value & 0x7f;
+        value = Math.floor(value / 128);
+        bytes.push(digit | (value > 0 ? 0x80 : 0));
+    } while (value > 0);
+    return bytes;
+}
+
+function messageField(field, bytes) {
+    return [...varint((field << 3) | 2), ...varint(bytes.length), ...bytes];
+}
+
+function numberField(field, value) {
+    return [...varint(field << 3), ...varint(value)];
+}
+
+function danmaku({ text, progress, mode, color }) {
+    return [
+        ...numberField(2, progress),
+        ...numberField(3, mode),
+        ...(color === undefined ? [] : numberField(4, color)),
+        ...messageField(7, new TextEncoder().encode(text)),
+    ];
+}
+
+const page = (cid, part = 1, duration = 300) => ({ cid, page: part, part: 'P' + part, duration });
+const request = (query) => new Request(HOST + '/player/?' + query);
 
 describe('parseDanmakuElems', () => {
-    it('decodes progress(mode2=ms), mode(field3) and content(field7) from a real-shaped segment', () => {
-        const buf = segReply([
-            danmakuElem({ content: '80年代迪厅必放金曲', progress: 95453, mode: 1 }),
-            danmakuElem({ content: '底部', progress: 120000, mode: 4 }),
-            danmakuElem({ content: '顶部', progress: 30000, mode: 5 }),
-            danmakuElem({ content: '特殊', progress: 1000, mode: 7 }),
+    it('decodes millisecond progress, mode, color and UTF-8 content from the segment fields', async () => {
+        const response = segmentReply([
+            danmaku({ text: '彈幕測試', progress: 95453, mode: 1, color: 65535 }),
+            danmaku({ text: '底部', progress: 120000, mode: 4 }),
+            danmaku({ text: '頂部', progress: 30000, mode: 5 }),
+            danmaku({ text: '特殊', progress: 1000, mode: 7 }),
         ]);
-        const elems = parseDanmakuElems(buf);
-        expect(elems).toEqual([
-            { text: '80年代迪厅必放金曲', time: 95.453, mode: 1, color: 16777215 },
+        expect(parseDanmakuElems(await response.arrayBuffer())).toEqual([
+            { text: '彈幕測試', time: 95.453, mode: 1, color: 65535 },
             { text: '底部', time: 120, mode: 4, color: 16777215 },
-            { text: '顶部', time: 30, mode: 5, color: 16777215 },
+            { text: '頂部', time: 30, mode: 5, color: 16777215 },
             { text: '特殊', time: 1, mode: 7, color: 16777215 },
         ]);
     });
 });
 
 describe('resolveBarrage', () => {
-    it('fetches segments, maps modes into the three arrays and sorts by time', async () => {
-        let segCalls = 0;
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: { b_3: 'B3', b_4: 'B4' } }),
-            'GenWebTicket': () => makeResponse({ data: { ticket: 'TICKET' } }),
-            'player/pagelist': () => makeResponse({ code: 0, data: [{ cid: 137649199, page: 1, part: 'p1', duration: 720 }] }),
-            'seg.so': (url) => {
-                segCalls += 1;
-                if (url.includes('segment_index=1')) {
-                    return binaryResponse(segReply([
-                        danmakuElem({ content: 'later scroll', progress: 400000, mode: 1 }),
-                        danmakuElem({ content: 'top & hi', progress: 30000, mode: 5 }),
-                    ]));
-                }
-                return binaryResponse(segReply([
-                    danmakuElem({ content: 'bottom one', progress: 360000, mode: 4 }),
-                    danmakuElem({ content: 'early scroll', progress: 5000, mode: 6 }),
-                ]));
-            },
+    it('requests official segments and sorts eligible comments in their three display modes', async () => {
+        const fetch = mockFetch({
+            [PAGELIST]: () => pageReply([page(123, 1, 720)]),
+            [SEGMENT]: (url) => url.searchParams.get('segment_index') === '1'
+                ? segmentReply([
+                    danmaku({ text: 'late', progress: 400000, mode: 1 }),
+                    danmaku({ text: 'top', progress: 30000, mode: 5, color: 65535 }),
+                    danmaku({ text: 'unsupported', progress: 1000, mode: 7 }),
+                ])
+                : segmentReply([
+                    danmaku({ text: 'bottom', progress: 360000, mode: 4 }),
+                    danmaku({ text: 'early', progress: 5000, mode: 6 }),
+                ]),
         });
 
-        const bar = await resolveBarrage('BV1Q541167Qg', 1);
-        expect(segCalls).toBe(2);
-        expect(bar.code).toBe(200);
-        expect(bar.bv).toBe('BV1Q541167Qg');
-        expect(bar.p).toBe('1');
-        expect(typeof bar.cid).toBe('number');
-        expect('title' in bar).toBe(true);
-        expect('owner' in bar).toBe(true);
-        expect(bar.data.RollBarrage).toEqual([
-            { time: '5.00000', text: '<color=#FFFFFF>early scroll</color>' },
-            { time: '400.00000', text: '<color=#FFFFFF>later scroll</color>' },
+        const result = await resolveBarrage(BVID, 1);
+        expect(fetch.mock.calls.map(([url]) => [url.origin, url.pathname])).toEqual([
+            ['https://api.bilibili.com', PAGELIST],
+            ['https://api.bilibili.com', SEGMENT],
+            ['https://api.bilibili.com', SEGMENT],
         ]);
-        expect(bar.data.BottomBarrage).toEqual([{ time: '360.00000', text: '<color=#FFFFFF>bottom one</color>' }]);
-        expect(bar.data.TopBarrage).toEqual([{ time: '30.00000', text: '<color=#FFFFFF>top & hi</color>' }]);
+        expect(result).toEqual({
+            code: 200, bv: BVID, p: '1', cid: 123, title: 'P1', owner: '',
+            data: {
+                RollBarrage: [
+                    { time: '5.00000', text: '<color=#FFFFFF>early</color>' },
+                    { time: '400.00000', text: '<color=#FFFFFF>late</color>' },
+                ],
+                BottomBarrage: [{ time: '360.00000', text: '<color=#FFFFFF>bottom</color>' }],
+                TopBarrage: [{ time: '30.00000', text: '<color=#00FFFF>top</color>' }],
+            },
+        });
     });
 
-    it('caps the segment count for very long videos', async () => {
-        const seen = new Set();
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: {} }),
-            'GenWebTicket': () => makeResponse({ data: {} }),
-            'player/pagelist': () => makeResponse({ code: 0, data: [{ cid: 1, page: 1, part: 'p', duration: 100000 }] }),
-            'seg.so': (url) => {
-                seen.add(url.match(/segment_index=(\d+)/)[1]);
-                return binaryResponse([0]);
-            },
+    it('caps requests at 90 segments for a long video', async () => {
+        const fetch = mockFetch({
+            [PAGELIST]: () => pageReply([page(123, 1, 100000)]),
+            [SEGMENT]: () => segmentReply(),
         });
-        await resolveBarrage('BV1Q541167Qg', 1);
-        expect(seen.size).toBe(40);
-        expect(Math.max(...[...seen].map(Number))).toBe(40);
+        await resolveBarrage(BVID, 1);
+
+        const segmentIndices = fetch.mock.calls.slice(1).map(([url]) => Number(url.searchParams.get('segment_index')));
+        expect(segmentIndices).toEqual(Array.from({ length: 90 }, (_, index) => index + 1));
     });
 });
 
-describe('/player route (resources=bilibarrage2)', () => {
-    it('returns { data: { TopBarrage, BottomBarrage, RollBarrage } } with CORS and cache headers', async () => {
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: {} }),
-            'GenWebTicket': () => makeResponse({ data: {} }),
-            'player/pagelist': () => makeResponse({ code: 0, data: [{ cid: 7, page: 1, part: 'p', duration: 300 }] }),
-            'seg.so': () => binaryResponse(segReply([danmakuElem({ content: 'hello', progress: 12000, mode: 1 })])),
+describe('/player resources=bilibarrage2', () => {
+    it('returns the player response shape with CORS and no-store headers', async () => {
+        mockFetch({
+            [PAGELIST]: () => pageReply([page(7)]),
+            [SEGMENT]: () => segmentReply([danmaku({ text: 'hello', progress: 12000, mode: 1 })]),
         });
-        const res = await worker.fetch(new Request(`${HOST}/player/?resources=bilibarrage2&id=BV1Q541167Qg`), {}, {});
-        expect(res.status).toBe(200);
-        expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
-        expect(res.headers.get('Cache-Control')).toBe('public, max-age=600');
-        const body = await res.json();
-        expect(body.code).toBe(200);
-        expect(body.bv).toBe('BV1Q541167Qg');
-        expect(body.p).toBe('1');
-        expect(body.data.TopBarrage).toEqual([]);
-        expect(body.data.BottomBarrage).toEqual([]);
-        expect(body.data.RollBarrage).toEqual([{ time: '12.00000', text: '<color=#FFFFFF>hello</color>' }]);
+        const response = await worker.fetch(request('resources=bilibarrage2&id=' + BVID));
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+        expect(response.headers.get('Cache-Control')).toBe('no-store');
+        const body = await response.json();
+        expect(body).toMatchObject({
+            code: 200, bv: BVID, p: '1',
+            data: {
+                TopBarrage: [], BottomBarrage: [],
+                RollBarrage: [{ time: '12.00000', text: '<color=#FFFFFF>hello</color>' }],
+            },
+        });
     });
 
-    it('redirects /player/?url=<bilibili link> to the playable proxy stream', async () => {
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: {} }),
-            'GenWebTicket': () => makeResponse({ data: {} }),
-            'web-interface/view': () => makeResponse({ code: 0, data: { cid: 123, title: 'TV video', pic: 'p', owner: { name: 'UP' } } }),
-            'web-interface/nav': () => makeResponse({ data: { wbi_img: { img_url: 'https://i0.hdslb.com/bfs/wbi/a.png', sub_url: 'https://i0.hdslb.com/bfs/wbi/b.png' } } }),
-            'player/playurl': () => makeResponse({ code: 0, data: { quality: 64, durl: [{ url: 'https://upos-sz-mirrorcosov.bilivideo.com/tv.mp4' }] } }),
+    it('retains the media redirect on the same route for normal video requests', async () => {
+        const upstream = 'https://sample.bilivideo.com/demo.mp4';
+        mockFetch({
+            '/x/web-interface/view': () => Response.json({ code: 0, data: { cid: 123, duration: 99, title: 'Test video' } }),
+            '/x/player/playurl': () => Response.json({ code: 0, data: { quality: 64, durl: [{ url: upstream }] } }),
         });
-        const res = await worker.fetch(new Request(`${HOST}/player/?url=https://www.bilibili.com/video/BV1Q541167Qg`), {}, {});
-        expect(res.status).toBe(302);
-        expect(res.headers.get('Location')).toContain('bili.test/proxy?url=');
-        expect(res.headers.get('Location')).toContain('tv.mp4');
+        const response = await worker.fetch(request('url=https://www.bilibili.com/video/' + BVID));
+
+        expect(response.status).toBe(302);
+        const redirect = new URL(response.headers.get('Location'));
+        expect(redirect.origin).toBe(HOST);
+        expect(redirect.pathname).toBe('/proxy');
+        expect(redirect.searchParams.get('url')).toBe(upstream);
     });
 
-    it('accepts Udon-glued request shapes (no proper &id separator)', async () => {
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: {} }),
-            'GenWebTicket': () => makeResponse({ data: {} }),
-            'player/pagelist': () => makeResponse({ code: 0, data: [{ cid: 7, page: 1, part: 'p', duration: 300 }] }),
-            'seg.so': () => binaryResponse(segReply([danmakuElem({ content: 'glued', progress: 1000, mode: 1 })])),
+    it('accepts separated and Udon-glued resource requests with valid page parameters', async () => {
+        mockFetch({
+            [PAGELIST]: () => pageReply([page(7), page(8, 2)]),
+            [SEGMENT]: () => segmentReply([danmaku({ text: 'glued', progress: 1000, mode: 1 })]),
         });
-        const shapes = [
-            `${HOST}/player/?resources=bilibarrage2?id=BV1Q541167Qg`,
-            `${HOST}/player/?resources=bilibarrage2BV1Q541167Qg`,
-            `${HOST}/player/?resources=bilibarrage2BV1Q541167Qg?p=2`,
-            `${HOST}/player/?resources=bilibarrage2&id=BV1Q541167Qg&p=2`,
-        ];
-        for (const shape of shapes) {
-            const res = await worker.fetch(new Request(shape), {}, {});
-            const body = await res.json();
-            expect(body.data ? body.data.RollBarrage : body).toEqual([{ time: '1.00000', text: '<color=#FFFFFF>glued</color>' }]);
+
+        for (const [query, expectedPage] of [
+            ['resources=bilibarrage2?id=' + BVID, '1'],
+            ['resources=bilibarrage2' + BVID, '1'],
+            ['resources=bilibarrage2' + BVID + '?p=2', '2'],
+            ['resources=bilibarrage2&id=' + BVID + '&p=2', '2'],
+        ]) {
+            const response = await worker.fetch(request(query));
+            expect(response.status).toBe(200);
+            expect(await response.json()).toMatchObject({
+                p: expectedPage,
+                data: { RollBarrage: [{ time: '1.00000', text: '<color=#FFFFFF>glued</color>' }] },
+            });
         }
     });
 
-    it('answers invalid BV ids and unknown resources with player-friendly errors', async () => {
-        installFetchMock({});
-        const bad = await (await worker.fetch(new Request(`${HOST}/player/?resources=bilibarrage2&id=nope`), {}, {})).json();
-        expect(bad).toEqual({ status: 'error', message: '无效的 BV 号' });
-        const unk = await (await worker.fetch(new Request(`${HOST}/player/?resources=searchimage&id=BV1Q541167Qg`), {}, {})).json();
-        expect(unk).toEqual({ status: 'error', message: '不支持的 resources 类型' });
+    it('returns player-friendly errors for invalid BV IDs and unknown resources', async () => {
+        const fetch = mockFetch({});
+        const invalid = await worker.fetch(request('resources=bilibarrage2&id=nope'));
+        const unknown = await worker.fetch(request('resources=searchimage&id=' + BVID));
+
+        expect(await invalid.json()).toEqual({ status: 'error', message: '无效的 BV 号' });
+        expect(await unknown.json()).toEqual({ status: 'error', message: '不支持的 resources 类型' });
+        expect(fetch).not.toHaveBeenCalled();
     });
 
-    it('supports the p (page) parameter for multi-part videos', async () => {
-        let requestedCid = null;
-        installFetchMock({
-            'finger/spi': () => makeResponse({ data: {} }),
-            'GenWebTicket': () => makeResponse({ data: {} }),
-            'player/pagelist': () => makeResponse({ code: 0, data: [
-                { cid: 111, page: 1, part: 'p1', duration: 100 },
-                { cid: 222, page: 2, part: 'p2', duration: 100 },
-            ] }),
-            'seg.so': (url) => {
-                requestedCid = url.match(/oid=(\d+)/)[1];
-                return binaryResponse(segReply([danmakuElem({ content: 'x', progress: 1000, mode: 1 })]));
-            },
+    it('uses the requested page CID and declines a missing page before fetching segments', async () => {
+        const fetch = mockFetch({
+            [PAGELIST]: () => pageReply([page(111), page(222, 2)]),
+            [SEGMENT]: () => segmentReply([danmaku({ text: 'P2', progress: 1000, mode: 1 })]),
         });
-        const res = await worker.fetch(new Request(`${HOST}/player/?resources=bilibarrage2&id=BV1Q541167Qg&p=2`), {}, {});
-        const body = await res.json();
-        expect(requestedCid).toBe('222');
-        expect(body.data.RollBarrage).toEqual([{ time: '1.00000', text: '<color=#FFFFFF>x</color>' }]);
-        expect(body.p).toBe('2');
+        const selected = await worker.fetch(request('resources=bilibarrage2&id=' + BVID + '&p=2'));
+        expect(selected.status).toBe(200);
+        expect(await selected.json()).toMatchObject({ p: '2', cid: 222 });
+        expect(fetch.mock.calls[1][0].searchParams.get('oid')).toBe('222');
+
+        fetch.mockClear();
+        const missing = await worker.fetch(request('resources=bilibarrage2&id=' + BVID + '&p=3'));
+        expect(missing.status).toBe(404);
+        expect(fetch.mock.calls.map(([url]) => url.pathname)).toEqual([PAGELIST]);
+    });
+
+    it('returns official segment denial without switching sources', async () => {
+        const fetch = mockFetch({
+            [PAGELIST]: () => pageReply([page(123)]),
+            [SEGMENT]: () => new Response(null, { status: 403 }),
+        });
+        const response = await worker.fetch(request('resources=bilibarrage2&id=' + BVID));
+
+        expect(response.status).toBe(403);
+        expect(response.headers.get('Cache-Control')).toBe('no-store');
+        expect(await response.json()).toEqual({ status: 'error', message: 'Bilibili 拒絕匿名請求' });
+        expect(fetch.mock.calls.map(([url]) => url.pathname)).toEqual([PAGELIST, SEGMENT]);
     });
 });

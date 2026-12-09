@@ -1,139 +1,144 @@
-/**
- * Task 4.2 — Unit tests for the safe JSON fetch helper fetchBiliJson(url, options).
- *
- * fetchBiliJson centralizes anti-crawl detection at the source: status-code
- * check, Content-Type / body sniffing, JSON.parse guarding, and code:-352
- * recognition. On any anti-crawl signal it throws an AntiCrawlError (Chinese
- * message), and it NEVER lets a raw "Unexpected token" / "is not valid JSON"
- * error escape. Non -352 business codes (e.g. -404) are returned as-is so the
- * callers' existing ERROR_MAP logic still runs (Preservation).
- *
- * Validates: Requirements 2.1, 2.2, 2.3, 2.5, 3.4
- */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker from '../index.js';
 
-import { describe, it, expect } from 'vitest';
-import fc from 'fast-check';
-import { fetchBiliJson, AntiCrawlError, ANTI_CRAWL_MSG } from '../index.js';
+const BVID = 'BV1AbCdEfGhJ';
+const VIEW = '/x/web-interface/view';
+const PLAYURL = '/x/player/playurl';
+const OFFICIAL_API = 'https://api.bilibili.com';
+const WORKER = 'https://bili.test';
 
-const URL = 'https://api.bilibili.com/x/web-interface/view?bvid=BVxxxxxxxxxx';
+afterEach(() => vi.unstubAllGlobals());
 
-function isEnglishJsonParseError(message) {
-    if (!message) return false;
-    return message.includes('Unexpected token') || message.includes('is not valid JSON');
+function mockFetch(routes) {
+    const fetch = vi.fn(async (input) => {
+        const url = new URL(input);
+        const reply = routes[url.pathname];
+        if (!reply) throw new Error('Unexpected upstream request: ' + url.pathname);
+        return reply();
+    });
+    vi.stubGlobal('fetch', fetch);
+    return fetch;
 }
 
-describe('fetchBiliJson — valid JSON is returned as-is', () => {
-    it('returns the parsed object for a normal {code:0,...} payload', async () => {
-        installFetchMock({
-            [ENDPOINTS.VIEW]: () =>
-                makeResponse({ code: 0, data: { cid: 123, title: 't' }, message: '0' }),
+function resolveRequest() {
+    return worker.fetch(new Request(WORKER + '/api/video?text=' + BVID + '&qn=64'));
+}
+
+const viewData = () => Response.json({ code: 0, data: { cid: 123, duration: 99, title: 'Public video' } });
+const refusedMessage = 'Bilibili 拒絕匿名請求';
+const missingMessage = 'Bilibili 影片資料或公開串流無法取得';
+
+async function expectError(response, status, message) {
+    expect(response.status).toBe(status);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(await response.json()).toEqual({ status: 'error', message });
+}
+
+function expectOnlyPaths(fetch, paths) {
+    expect(fetch.mock.calls.map(([url]) => [url.origin, url.pathname])).toEqual(
+        paths.map(path => [OFFICIAL_API, path]),
+    );
+}
+
+describe('official video JSON responses', () => {
+    it('returns a playable same-origin proxy URL for a successful official response', async () => {
+        const media = 'https://sample.bilivideo.com/demo.mp4';
+        const fetch = mockFetch({
+            [VIEW]: viewData,
+            [PLAYURL]: () => Response.json({ code: 0, data: { quality: 64, durl: [{ url: media }] } }),
         });
-        const json = await fetchBiliJson(URL, { headers: { 'User-Agent': 'x' } });
-        expect(json).toEqual({ code: 0, data: { cid: 123, title: 't' }, message: '0' });
+        const response = await resolveRequest();
+
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body).toMatchObject({
+            status: 'success', title: 'Public video', bvid: BVID, cid: 123, duration: 99, quality: 64,
+        });
+        const proxy = new URL(body.playableUrl);
+        expect(proxy.origin).toBe(WORKER);
+        expect(proxy.pathname).toBe('/proxy');
+        expect(proxy.searchParams.get('url')).toBe(media);
+        expectOnlyPaths(fetch, [VIEW, PLAYURL]);
     });
 
-    it('returns a -404 business-code object as-is (NOT intercepted)', async () => {
-        installFetchMock({
-            [ENDPOINTS.VIEW]: () => makeResponse({ code: -404, message: '啥都木有' }),
-        });
-        const json = await fetchBiliJson(URL);
-        expect(json).toEqual({ code: -404, message: '啥都木有' });
+    it('uses anonymous public requests with redirect protection and a bounded timeout', async () => {
+        const fetch = mockFetch({ [VIEW]: () => Response.json({ code: -404 }) });
+        await resolveRequest();
+
+        const [, options] = fetch.mock.calls[0];
+        const headers = new Headers(options.headers);
+        expect(options.redirect).toBe('error');
+        expect(options.signal).toBeInstanceOf(AbortSignal);
+        expect(headers.get('accept')).toBe('application/json');
+        expect(headers.get('referer')).toBe('https://www.bilibili.com/video/' + BVID + '/');
+        expect(headers.has('cookie')).toBe(false);
+        expect(headers.has('authorization')).toBe(false);
+        expectOnlyPaths(fetch, [VIEW]);
     });
 
-    it('does not intercept other non-zero, non -352 business codes', async () => {
-        for (const code of [-400, -403, -10403, 62002, 62004]) {
-            installFetchMock({
-                [ENDPOINTS.VIEW]: () => makeResponse({ code, message: 'biz' }),
+    it('maps the provider not-found code to 404 before requesting playback', async () => {
+        const fetch = mockFetch({ [VIEW]: () => Response.json({ code: -404, message: 'not found' }) });
+
+        await expectError(await resolveRequest(), 404, missingMessage);
+        expectOnlyPaths(fetch, [VIEW]);
+    });
+
+    it('maps ordinary provider failures and absent success data to 502', async () => {
+        for (const payload of [{ code: -400 }, { code: 62004 }, { code: 0 }, null]) {
+            const fetch = mockFetch({ [VIEW]: () => Response.json(payload) });
+
+            await expectError(await resolveRequest(), 502, missingMessage);
+            expectOnlyPaths(fetch, [VIEW]);
+        }
+    });
+});
+
+describe('official denial and malformed JSON', () => {
+    it('preserves access denial statuses and makes no secondary lookup', async () => {
+        for (const status of [401, 403, 412, 429, 451]) {
+            const fetch = mockFetch({ [VIEW]: () => new Response('blocked', { status }) });
+
+            await expectError(await resolveRequest(), status, refusedMessage);
+            expectOnlyPaths(fetch, [VIEW]);
+        }
+    });
+
+    it('treats provider access-denial JSON as a 403 without retrying another source', async () => {
+        for (const code of [-101, -352, -403, -412, -10403, 62002]) {
+            const fetch = mockFetch({ [VIEW]: () => Response.json({ code }) });
+
+            await expectError(await resolveRequest(), 403, refusedMessage);
+            expectOnlyPaths(fetch, [VIEW]);
+        }
+    });
+
+    it('rejects an HTML challenge response without exposing its body', async () => {
+        const fetch = mockFetch({
+            [VIEW]: () => new Response('<html>upstream challenge</html>', { headers: { 'Content-Type': 'text/html' } }),
+        });
+
+        await expectError(await resolveRequest(), 502, 'Bilibili 公開來源沒有回傳 JSON');
+        expectOnlyPaths(fetch, [VIEW]);
+    });
+
+    it('rejects invalid JSON without exposing the parser exception or upstream body', async () => {
+        for (const body of ['<html>upstream challenge</html>', '{broken json']) {
+            const fetch = mockFetch({
+                [VIEW]: () => new Response(body, { headers: { 'Content-Type': 'application/json' } }),
             });
-            const json = await fetchBiliJson(URL);
-            expect(json.code).toBe(code);
+
+            await expectError(await resolveRequest(), 502, 'Bilibili 公開來源回傳無效 JSON');
+            expectOnlyPaths(fetch, [VIEW]);
         }
     });
-});
 
-describe('fetchBiliJson — anti-crawl responses throw AntiCrawlError', () => {
-    it('throws AntiCrawlError for an HTML risk-control page (text/html)', async () => {
-        installFetchMock({ [ENDPOINTS.NAV]: () => htmlAntiCrawlResponse() });
-        const navUrl = 'https://api.bilibili.com/x/web-interface/nav';
-        let err = null;
-        try {
-            await fetchBiliJson(navUrl);
-        } catch (e) {
-            err = e;
-        }
-        expect(err).toBeInstanceOf(AntiCrawlError);
-        expect(err.name).toBe('AntiCrawlError');
-        expect(err.message).toBe(ANTI_CRAWL_MSG);
-        expect(isEnglishJsonParseError(err.message)).toBe(false);
-    });
-
-    it('throws AntiCrawlError when body starts with "<" but Content-Type is application/json', async () => {
-        installFetchMock({ [ENDPOINTS.VIEW]: () => htmlBodyAsJsonResponse() });
-        await expect(fetchBiliJson(URL)).rejects.toBeInstanceOf(AntiCrawlError);
-    });
-
-    it('throws AntiCrawlError for a non-2xx response (e.g. 412)', async () => {
-        installFetchMock({ [ENDPOINTS.PLAYURL]: () => nonOkResponse(412) });
-        const playUrl = 'https://api.bilibili.com/x/player/wbi/playurl?bvid=x';
-        await expect(fetchBiliJson(playUrl)).rejects.toBeInstanceOf(AntiCrawlError);
-    });
-
-    it('throws AntiCrawlError for code:-352 risk-control JSON', async () => {
-        installFetchMock({ [ENDPOINTS.VIEW]: () => code352Response() });
-        let err = null;
-        try {
-            await fetchBiliJson(URL);
-        } catch (e) {
-            err = e;
-        }
-        expect(err).toBeInstanceOf(AntiCrawlError);
-        expect(err.message).toBe(ANTI_CRAWL_MSG);
-    });
-
-    it('throws AntiCrawlError (not a SyntaxError) for malformed JSON with application/json', async () => {
-        installFetchMock({
-            [ENDPOINTS.VIEW]: () => makeResponse('{not json', { status: 200, contentType: 'application/json' }),
+    it('returns the playback source denial after metadata, with no alternate source request', async () => {
+        const fetch = mockFetch({
+            [VIEW]: viewData,
+            [PLAYURL]: () => Response.json({ code: -352 }),
         });
-        let err = null;
-        try {
-            await fetchBiliJson(URL);
-        } catch (e) {
-            err = e;
-        }
-        expect(err).toBeInstanceOf(AntiCrawlError);
-        expect(isEnglishJsonParseError(err.message)).toBe(false);
-    });
-});
 
-describe('fetchBiliJson — never leaks English JSON parse errors (property)', () => {
-    const ANTI_CRAWL_FACTORIES = {
-        html: () => htmlAntiCrawlResponse(),
-        htmlAsJson: () => htmlBodyAsJsonResponse(),
-        code352: () => code352Response(),
-        nonOk: () => nonOkResponse(412),
-    };
-
-    it('throws AntiCrawlError with the Chinese message for every anti-crawl response type', async () => {
-        await fc.assert(
-            fc.asyncProperty(
-                fc.constantFrom('html', 'htmlAsJson', 'code352', 'nonOk'),
-                async (type) => {
-                    installFetchMock({ [ENDPOINTS.VIEW]: ANTI_CRAWL_FACTORIES[type] });
-                    let err = null;
-                    try {
-                        await fetchBiliJson(URL);
-                    } catch (e) {
-                        err = e;
-                    }
-                    expect(err, `[${type}] expected a thrown error`).toBeInstanceOf(AntiCrawlError);
-                    expect(err.message, `[${type}] message`).toBe(ANTI_CRAWL_MSG);
-                    expect(
-                        isEnglishJsonParseError(err.message),
-                        `[${type}] leaked English JSON parse error: ${err.message}`,
-                    ).toBe(false);
-                },
-            ),
-            { numRuns: 40 },
-        );
+        await expectError(await resolveRequest(), 403, refusedMessage);
+        expectOnlyPaths(fetch, [VIEW, PLAYURL]);
     });
 });
