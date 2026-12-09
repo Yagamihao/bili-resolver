@@ -12,6 +12,12 @@ Cloudflare Worker 透過 Bilibili 的公開 HTTPS 介面查詢影片資料，並
 
 VRChat 的 Public 與 Group Public 房間須在世界的 Video Player Allowed Domains 設定中加入部署網域。播放這類外部網域的訪客需啟用 Allow Untrusted URLs。
 
+## 診斷
+
+Worker 為每個實際請求到的 `view`、`pagelist` 和 `playurl` 階段記錄 `bilibili_public_api` 事件。欄位包含 `stage`、`httpStatus`、`bilibiliCode` 與 `failure`。無 HTTP 回應、無法取得數字代碼或階段成功時，各欄以 `null` 表示不適用。遇到拒絕立即停止解析。
+
+`/api/video` 的上游失敗回應會附上同樣的 `diagnostic` 欄位。Cloudflare Workers Logs 可依事件名稱篩選。已停用自動呼叫記錄，避免把帶簽章的媒體查詢字串留在日誌。自訂事件只寫固定欄位，不包含網址、標頭或回應本文。
+
 ## 本機驗證
 
 ```bash

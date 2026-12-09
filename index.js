@@ -1,7 +1,7 @@
 /**
  * Beach Bilibili playback worker. Anonymous HTTPS requests to public Bilibili APIs.
  */
-const VERSION = '20261209-003';
+const VERSION = '20261209-004';
 const VIDEO_SITE = 'https://www.bilibili.com/';
 const VIDEO_API = 'https://api.bilibili.com';
 const LIVE_API = 'https://api.live.bilibili.com';
@@ -10,10 +10,61 @@ const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const ACCESS_HTTP_STATUS = new Set([401, 403, 412, 429, 451]);
 const ACCESS_API_CODES = new Set([-101, -352, -403, -412, -10403, 62002]);
 
+const VIDEO_API_PHASES = new Set(['view', 'pagelist', 'playurl']);
+const MAX_DIAGNOSTIC_JSON_BYTES = 16384;
+
 class PublicSourceError extends Error {
-    constructor(message, status = 502) {
+    constructor(message, status = 502, diagnostic = undefined) {
         super(message);
         this.status = status;
+        this.diagnostic = diagnostic;
+    }
+}
+
+function biliNumericCode(value) {
+    return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 ? value : null;
+}
+
+function videoApiDiagnostic(phase, category, httpStatus = null, biliCode = null) {
+    if (!VIDEO_API_PHASES.has(phase)) return undefined;
+    const diagnostic = { stage: phase, httpStatus, bilibiliCode: biliNumericCode(biliCode), failure: category };
+    console.info({ event: 'bilibili_public_api', ...diagnostic });
+    return diagnostic;
+}
+
+function hasJsonContentType(response) {
+    return (response.headers.get('Content-Type') || '').toLowerCase().includes('application/json');
+}
+
+async function discardResponseBody(response) {
+    try { await response.body?.cancel(); } catch { /* The HTTP status remains authoritative. */ }
+}
+
+async function readFailureBiliCode(response) {
+    if (!response.body || !hasJsonContentType(response)) {
+        await discardResponseBody(response);
+        return null;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let json = '';
+    let length = 0;
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            length += value.byteLength;
+            if (length > MAX_DIAGNOSTIC_JSON_BYTES) {
+                await reader.cancel();
+                return null;
+            }
+            json += decoder.decode(value, { stream: true });
+        }
+        return biliNumericCode(JSON.parse(json + decoder.decode())?.code);
+    } catch {
+        return null;
+    } finally {
+        reader.releaseLock();
     }
 }
 
@@ -27,39 +78,47 @@ function videoReferer(bvid) {
     return /^BV[a-zA-Z0-9]{10}$/.test(bvid || '') ? new URL('/video/' + bvid + '/', VIDEO_SITE).href : VIDEO_SITE;
 }
 
-async function fetchPublicApi(url, accept = 'application/json', bvid = url.searchParams.get('bvid')) {
+async function fetchPublicApi(url, { accept = 'application/json', bvid = url.searchParams.get('bvid'), phase } = {}) {
     let response;
     try {
         response = await fetch(url, { redirect: 'manual', headers: { Accept: accept, Referer: videoReferer(bvid), 'User-Agent': PUBLIC_USER_AGENT }, signal: AbortSignal.timeout(8000) });
-    } catch {
-        throw new PublicSourceError('Bilibili 公開來源暫時無法連線');
-    }
-    if (ACCESS_HTTP_STATUS.has(response.status)) {
-        await response.body?.cancel();
-        throw new PublicSourceError('Bilibili 拒絕匿名請求', response.status);
+    } catch (e) {
+        const category = e?.name === 'TimeoutError' ? 'timeout' : 'network_error';
+        throw new PublicSourceError('Bilibili 公開來源暫時無法連線', 502, videoApiDiagnostic(phase, category));
     }
     if (!response.ok) {
-        await response.body?.cancel();
-        throw new PublicSourceError('Bilibili 公開來源回應異常', response.status === 404 ? 404 : 502);
+        let biliCode = null;
+        if (VIDEO_API_PHASES.has(phase)) biliCode = await readFailureBiliCode(response);
+        else await discardResponseBody(response);
+
+        const accessBlocked = ACCESS_HTTP_STATUS.has(response.status);
+        const category = accessBlocked ? 'http_access_denied' : response.status >= 300 && response.status < 400 ? 'redirect_rejected' : 'http_error';
+        const message = accessBlocked ? 'Bilibili 拒絕匿名請求' : 'Bilibili 公開來源回應異常';
+        const status = accessBlocked || response.status === 404 ? response.status : 502;
+        throw new PublicSourceError(message, status, videoApiDiagnostic(phase, category, response.status, biliCode));
     }
     return response;
 }
 
-async function fetchPublicJson(origin, path, params) {
-    const response = await fetchPublicApi(apiUrl(origin, path, params));
-    if (!(response.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) {
-        await response.body?.cancel();
-        throw new PublicSourceError('Bilibili 公開來源沒有回傳 JSON');
+async function fetchPublicJson(origin, path, params, phase) {
+    const response = await fetchPublicApi(apiUrl(origin, path, params), { phase });
+    const classify = (category, biliCode) => videoApiDiagnostic(phase, category, response.status, biliCode);
+    if (!hasJsonContentType(response)) {
+        await discardResponseBody(response);
+        throw new PublicSourceError('Bilibili 公開來源沒有回傳 JSON', 502, classify('unexpected_content_type'));
     }
     let result;
     try { result = await response.json(); }
-    catch { throw new PublicSourceError('Bilibili 公開來源回傳無效 JSON'); }
-    if (ACCESS_API_CODES.has(result?.code)) {
-        throw new PublicSourceError('Bilibili 拒絕匿名請求', 403);
+    catch { throw new PublicSourceError('Bilibili 公開來源回傳無效 JSON', 502, classify('invalid_json')); }
+    const code = biliNumericCode(result?.code);
+    if (ACCESS_API_CODES.has(code)) {
+        throw new PublicSourceError('Bilibili 拒絕匿名請求', 403, classify('bilibili_access_denied', code));
     }
-    if (result?.code !== 0 || !result.data) {
-        throw new PublicSourceError('Bilibili 影片資料或公開串流無法取得', result?.code === -404 ? 404 : 502);
+    if (code !== 0 || !result.data) {
+        const category = code !== 0 ? 'bilibili_error' : 'missing_data';
+        throw new PublicSourceError('Bilibili 影片資料或公開串流無法取得', code === -404 ? 404 : 502, classify(category, code));
     }
+    classify(null, code);
     return result;
 }
 
@@ -157,14 +216,14 @@ function videoRedirect(location) {
 }
 
 async function resolveVideo(bvid, qn, host, selection = { page: null, cid: null }) {
-    const { data: metadata } = await fetchPublicJson(VIDEO_API, '/x/web-interface/view', { bvid });
+    const { data: metadata } = await fetchPublicJson(VIDEO_API, '/x/web-interface/view', { bvid }, 'view');
     if (metadata?.rights?.pay === 1) throw new PublicSourceError('此影片需要付費權限', 403);
 
     const explicitPart = selection.page !== null || selection.cid !== null;
     const defaultCid = Number(metadata.cid);
     const defaultDuration = Number(metadata.duration);
     const part = explicitPart || !Number.isSafeInteger(defaultCid) || defaultCid < 1
-        ? selectVideoPart(await fetchPublicJson(VIDEO_API, '/x/player/pagelist', { bvid }),
+        ? selectVideoPart(await fetchPublicJson(VIDEO_API, '/x/player/pagelist', { bvid }, 'pagelist'),
             explicitPart ? selection : { page: 1, cid: null })
         : null;
     const page = part?.page ?? 1;
@@ -173,7 +232,7 @@ async function resolveVideo(bvid, qn, host, selection = { page: null, cid: null 
     const title = part?.part || metadata.title || bvid;
     const result = await fetchPublicJson(VIDEO_API, '/x/player/playurl', {
         bvid, cid, qn: qn || 116, fnval: 1, fnver: 0, platform: 'html5',
-    });
+    }, 'playurl');
     const streams = result.data.durl;
     if (!Array.isArray(streams) || streams.length !== 1 || !streams[0]?.url) {
         throw new PublicSourceError('Bilibili 未提供單一可播放的公開媒體檔案');
@@ -747,7 +806,7 @@ async function resolveBarrage(bvid, page) {
     const elems = [];
     for (let i = 1; i <= segments && elems.length < MAX_DANMAKU_ITEMS; i++) {
         const source = apiUrl(VIDEO_API, '/x/v2/dm/web/seg.so', { type: 1, oid: cid, pid: 0, segment_index: i });
-        const response = await fetchPublicApi(source, 'application/octet-stream', bvid);
+        const response = await fetchPublicApi(source, { accept: 'application/octet-stream', bvid });
         const type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
         if (!type || type.startsWith('text/') || type.includes('json')) {
             await response.body?.cancel();
@@ -939,7 +998,8 @@ export default {
                 });
             } catch (e) {
                 const message = (e instanceof PublicSourceError || e instanceof VideoPartError) ? e.message : 'Bilibili 公開來源暫時無法連線';
-                return new Response(JSON.stringify({ status: 'error', message }), {
+                const diagnostic = e instanceof PublicSourceError ? e.diagnostic : undefined;
+                return new Response(JSON.stringify({ status: 'error', message, diagnostic }), {
                     status: (e instanceof VideoPartError || e instanceof PublicSourceError) ? e.status : 502,
                     headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }
                 });

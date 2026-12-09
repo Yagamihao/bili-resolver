@@ -100,7 +100,11 @@ describe('Video resolver', () => {
             const response = await request('/api/video?text=' + bvid);
 
             expect(response.status).toBe(expectedStatus);
-            expect(await response.json()).toEqual({ status: 'error', message: expect.any(String) });
+            expect(await response.json()).toEqual({
+                status: 'error', message: expect.any(String),
+                diagnostic: { stage: 'playurl', httpStatus: 200, bilibiliCode: code,
+                    failure: expectedStatus === 403 ? 'bilibili_access_denied' : 'bilibili_error' },
+            });
             expect(upstream).toHaveBeenCalledTimes(2);
         },
     );

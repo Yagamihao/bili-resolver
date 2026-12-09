@@ -31,7 +31,10 @@ const missingMessage = 'Bilibili 影片資料或公開串流無法取得';
 async function expectError(response, status, message) {
     expect(response.status).toBe(status);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
-    expect(await response.json()).toEqual({ status: 'error', message });
+    expect(await response.json()).toEqual({
+        status: 'error', message,
+        diagnostic: expect.objectContaining({ stage: expect.any(String), failure: expect.any(String) }),
+    });
 }
 
 function expectOnlyPaths(fetch, paths) {

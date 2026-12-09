@@ -5,3 +5,9 @@ compatibility_date = "2026-01-24"
 
 [placement]
 mode = "smart"
+
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
