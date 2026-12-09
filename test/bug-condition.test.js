@@ -31,7 +31,7 @@ describe('Official public playback failures', () => {
         });
         expect(fetch).toHaveBeenCalledTimes(1);
         expect(new URL(fetch.mock.calls[0][0]).origin).toBe('https://api.bilibili.com');
-        expect(fetch.mock.calls[0][1].redirect).toBe('error');
+        expect(fetch.mock.calls[0][1].redirect).toBe('manual');
     });
 
     it('does not submit playback requests if the official pagelist rejects the request', async () => {

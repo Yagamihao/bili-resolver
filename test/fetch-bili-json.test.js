@@ -67,12 +67,24 @@ describe('official video JSON responses', () => {
 
         const [, options] = fetch.mock.calls[0];
         const headers = new Headers(options.headers);
-        expect(options.redirect).toBe('error');
+        expect(options.redirect).toBe('manual');
         expect(options.signal).toBeInstanceOf(AbortSignal);
         expect(headers.get('accept')).toBe('application/json');
         expect(headers.get('referer')).toBe('https://www.bilibili.com/video/' + BVID + '/');
         expect(headers.has('cookie')).toBe(false);
         expect(headers.has('authorization')).toBe(false);
+        expectOnlyPaths(fetch, [VIEW]);
+    });
+
+    it('rejects an upstream redirect without requesting the destination', async () => {
+        const fetch = mockFetch({
+            [VIEW]: () => new Response(null, {
+                status: 302,
+                headers: { Location: 'https://example.invalid/unexpected' },
+            }),
+        });
+
+        await expectError(await resolveRequest(), 502, 'Bilibili 公開來源回應異常');
         expectOnlyPaths(fetch, [VIEW]);
     });
 

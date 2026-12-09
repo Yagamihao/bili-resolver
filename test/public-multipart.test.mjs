@@ -31,7 +31,7 @@ function fixture(t, options = {}) {
             });
         }
         assert.equal(url.origin, apiOrigin, 'unexpected external transport');
-        assert.equal(init.redirect, 'error');
+        assert.equal(init.redirect, 'manual');
         const requestHeaders = new Headers(init.headers);
         assert.equal(requestHeaders.get('Cookie'), null);
         assert.equal(requestHeaders.get('Authorization'), null);
@@ -302,7 +302,7 @@ test('anonymous live lookup only uses the official live API and proxies the sele
         const url = new URL(input);
         calls.push(url);
         assert.equal(url.origin, 'https://api.live.bilibili.com');
-        assert.equal(init.redirect, 'error');
+        assert.equal(init.redirect, 'manual');
         assert.equal(new Headers(init.headers).get('Cookie'), null);
         if (url.pathname.endsWith('/get_info')) {
             return Response.json({ code: 0, data: { title: 'Live', room_id: 42, live_status: 1 } });

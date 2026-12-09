@@ -1,7 +1,7 @@
 /**
  * Beach Bilibili playback worker. Anonymous HTTPS requests to public Bilibili APIs.
  */
-const VERSION = '20261209-002';
+const VERSION = '20261209-003';
 const VIDEO_SITE = 'https://www.bilibili.com/';
 const VIDEO_API = 'https://api.bilibili.com';
 const LIVE_API = 'https://api.live.bilibili.com';
@@ -30,7 +30,7 @@ function videoReferer(bvid) {
 async function fetchPublicApi(url, accept = 'application/json', bvid = url.searchParams.get('bvid')) {
     let response;
     try {
-        response = await fetch(url, { redirect: 'error', headers: { Accept: accept, Referer: videoReferer(bvid), 'User-Agent': PUBLIC_USER_AGENT }, signal: AbortSignal.timeout(8000) });
+        response = await fetch(url, { redirect: 'manual', headers: { Accept: accept, Referer: videoReferer(bvid), 'User-Agent': PUBLIC_USER_AGENT }, signal: AbortSignal.timeout(8000) });
     } catch {
         throw new PublicSourceError('Bilibili 公開來源暫時無法連線');
     }
