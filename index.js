@@ -1,7 +1,10 @@
+import { handleDirectRelayRequest } from './direct-relay.mjs';
+export { DirectRelayStore } from './direct-relay.mjs';
+
 /**
  * Beach Bilibili playback worker. Anonymous HTTPS requests to public Bilibili APIs.
  */
-const VERSION = '20261209-004';
+const VERSION = '20261210-001';
 const VIDEO_SITE = 'https://www.bilibili.com/';
 const VIDEO_API = 'https://api.bilibili.com';
 const LIVE_API = 'https://api.live.bilibili.com';
@@ -855,7 +858,9 @@ async function resolveBarrage(bvid, page) {
 }
 
 export default {
-    async fetch(request) {
+    async fetch(request, env) {
+        const directRelayReply = await handleDirectRelayRequest(request, env);
+        if (directRelayReply !== null) return directRelayReply;
         const url = new URL(request.url);
         const host = url.origin;
         const path = url.pathname;

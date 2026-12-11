@@ -7,7 +7,8 @@
   "main": "index.js",
   "scripts": {
     "test": "vitest --run",
-    "test:multipart": "node --test test/public-multipart.test.mjs"
+    "test:multipart": "node --test test/public-multipart.test.mjs",
+    "test:direct-relay": "node --test test/direct-relay.test.mjs"
   },
   "devDependencies": {
     "fast-check": "^3.23.2",

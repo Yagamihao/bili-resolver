@@ -3,6 +3,8 @@ main = "index.js"
 account_id = "aea178b4d2b4a3b67ffa3c2bf2a54e53"
 compatibility_date = "2026-01-24"
 
+keep_vars = true
+
 [placement]
 mode = "smart"
 
@@ -11,3 +13,6 @@ enabled = true
 
 [observability.logs]
 invocation_logs = false
+
+[vars]
+DIRECT_RELAY_ENABLED = "false"
